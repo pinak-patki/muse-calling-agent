@@ -23,6 +23,7 @@ object BridgeClient {
     const val DEFAULT_BRIDGE_URL = "http://127.0.0.1:8000"
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val pollExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun prefs(context: Context) =
@@ -136,29 +137,35 @@ object BridgeClient {
     fun fetchNextMuseMessagesAsync(
         context: Context,
         callId: String?,
-        onMessages: (List<String>) -> Unit
+        waitSec: Int = 15,
+        onComplete: (List<String>, Boolean) -> Unit
     ) {
         if (callId.isNullOrBlank()) return
         val appContext = context.applicationContext
         val baseUrl = getBridgeUrl(appContext)
         val apiKey = getApiKey(appContext)
-        executor.execute {
-            val (ok, body) = getRequest("$baseUrl/api/calls/$callId/next", apiKey)
-            if (!ok || body.isBlank()) return@execute
+        pollExecutor.execute {
+            val (ok, body) = getRequest("$baseUrl/api/calls/$callId/next?wait_sec=$waitSec", apiKey)
+            if (!ok || body.isBlank()) {
+                mainHandler.post { onComplete(emptyList(), false) }
+                return@execute
+            }
             try {
                 val json = JSONObject(body)
-                val arr = json.optJSONArray("messages") ?: return@execute
-                if (arr.length() == 0) return@execute
+                val state = json.optString("call_state")
+                val terminal = state in setOf("ended", "declined", "missed_timeout", "failed")
+                val arr = json.optJSONArray("messages")
                 val list = mutableListOf<String>()
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i).trim()
-                    if (item.isNotEmpty()) list.add(item)
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optString(i).trim()
+                        if (item.isNotEmpty()) list.add(item)
+                    }
                 }
-                if (list.isNotEmpty()) {
-                    mainHandler.post { onMessages(list) }
-                }
+                mainHandler.post { onComplete(list, terminal) }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to parse /next response", e)
+                mainHandler.post { onComplete(emptyList(), false) }
             }
         }
     }
@@ -170,7 +177,7 @@ object BridgeClient {
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 5_000
-                readTimeout = 5_000
+                readTimeout = 20_000
                 if (apiKey.isNotEmpty()) {
                     setRequestProperty("X-API-Key", apiKey)
                 }

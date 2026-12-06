@@ -49,24 +49,32 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
     private lateinit var transcriptView: TextView
     private lateinit var replyButton: Button
 
+    private var isLongPolling = false
+
     private val restartListeningRunnable = Runnable {
         if (keepListeningDuringCall && !isSpeaking && !isFinishing && !isDestroyed) {
             beginRecognitionSession()
         }
     }
 
-    private val pollMuseMessagesRunnable = object : Runnable {
-        override fun run() {
-            if (isFinishing || isDestroyed) return
-            val id = callId
-            if (!id.isNullOrBlank() && !isSpeaking) {
-                BridgeClient.fetchNextMuseMessagesAsync(this@CallActivity, id) { messages ->
-                    if (!isFinishing && !isDestroyed && messages.isNotEmpty()) {
-                        onNewMuseMessages(messages)
-                    }
-                }
+    private val pollMuseMessagesRunnable = Runnable {
+        startMuseMessageLongPoll()
+    }
+
+    private fun startMuseMessageLongPoll() {
+        val id = callId
+        if (id.isNullOrBlank() || isFinishing || isDestroyed || isLongPolling) return
+        isLongPolling = true
+        BridgeClient.fetchNextMuseMessagesAsync(this, id, waitSec = 15) { messages, terminal ->
+            isLongPolling = false
+            if (isFinishing || isDestroyed) return@fetchNextMuseMessagesAsync
+            if (messages.isNotEmpty()) {
+                onNewMuseMessages(messages)
             }
-            mainHandler.postDelayed(this, 1_500L)
+            if (!terminal) {
+                val delay = if (messages.isNotEmpty()) 50L else 300L
+                mainHandler.postDelayed(pollMuseMessagesRunnable, delay)
+            }
         }
     }
 
@@ -87,7 +95,7 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
         requestVoiceAudioFocus()
         tts = TextToSpeech(this, this)
         if (!callId.isNullOrBlank()) {
-            mainHandler.postDelayed(pollMuseMessagesRunnable, 1_500L)
+            startMuseMessageLongPoll()
         }
     }
 
@@ -288,9 +296,9 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600L)
         }
         isListening = true
         stateLabel.text = "Listening — speak whenever ready..."
@@ -385,7 +393,7 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
                 )
             }
             if (keepListeningDuringCall && !isSpeaking) {
-                scheduleListeningRestart(250L)
+                scheduleListeningRestart(150L)
             }
         }
 

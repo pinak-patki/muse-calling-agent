@@ -1,12 +1,13 @@
 """Muse Calling Agent — FastAPI + FCM Bridge.
 
 Receives outbound call requests and mid-call replies from Meta Muse (or test
-clients) and delivers high-priority data-only FCM messages plus same-call
-conversation turns to the Android app. Holds no AI agent or task scheduler.
+clients) and delivers high-priority data-only FCM messages plus instant
+same-call conversation turns to the Android app.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -43,8 +44,35 @@ VALID_CALL_STATUSES = {
     "failed",
 }
 
-ACTIVE_CALL_WINDOW_SECONDS = 300
+ACTIVE_CALL_WINDOW_SECONDS = 900
 _db_initialized = False
+_user_turn_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+_muse_msg_events: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+
+
+def _get_or_create_event(
+    store: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]],
+    call_id: str,
+) -> asyncio.Event:
+    loop = asyncio.get_running_loop()
+    entry = store.get(call_id)
+    if entry is None or entry[0] is not loop:
+        event = asyncio.Event()
+        store[call_id] = (loop, event)
+        return event
+    return entry[1]
+
+
+def _notify_event(
+    store: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]],
+    call_id: str,
+) -> None:
+    entry = store.get(call_id)
+    if entry is None:
+        return
+    loop, event = entry
+    if not loop.is_closed():
+        loop.call_soon_threadsafe(event.set)
 
 
 def utc_now() -> datetime:
@@ -153,8 +181,8 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Muse Calling Agent Bridge",
-    description="Outbound incoming-call trigger, live multi-turn call messaging, and status bridge for Meta Muse.",
-    version="0.4.0",
+    description="Outbound incoming-call trigger, instant multi-turn call messaging, and status bridge for Meta Muse.",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -179,7 +207,7 @@ class DeviceRegisterRequest(BaseModel):
     device_id: str = Field(min_length=1, max_length=128)
     fcm_token: str = Field(min_length=10, max_length=4096)
     device_name: str = Field(default="Android Device", max_length=128)
-    app_version: str = Field(default="0.4.0", max_length=64)
+    app_version: str = Field(default="0.5.0", max_length=64)
 
 
 class InitiateCallRequest(BaseModel):
@@ -268,6 +296,7 @@ def _queue_muse_message_in_active_call(call_id: str, message_text: str) -> dict[
             (now, call_id),
         )
         conn.commit()
+    _notify_event(_muse_msg_events, call_id)
     return {
         "ok": True,
         "call_id": call_id,
@@ -287,8 +316,6 @@ def _place_call(payload: InitiateCallRequest) -> dict[str, Any]:
     device_id, fcm_token = _resolve_target_device(payload.device_id)
     message_text = payload.message.strip()
 
-    # If the user is currently in an active answered call on this device,
-    # deliver Muse's next reply onto that same call instead of ringing again.
     active_call = _find_active_answered_call(device_id, payload.call_id)
     if active_call is not None:
         return _queue_muse_message_in_active_call(active_call["call_id"], message_text)
@@ -297,8 +324,6 @@ def _place_call(payload: InitiateCallRequest) -> dict[str, Any]:
     caller_name = payload.caller_name.strip() or "Muse"
     now = utc_now_iso()
 
-    # Data-only high-priority FCM message: invokes FirebaseMessagingService.onMessageReceived()
-    # on Android without generic OS notification fallback.
     fcm_message = messaging.Message(
         token=fcm_token,
         data={
@@ -488,14 +513,16 @@ def say_in_active_call(
 
 
 @app.get("/call/{call_id}")
-def get_call_muse(
+async def get_call_muse(
     call_id: str,
     wait_sec: int = Query(default=0, ge=0, le=25),
     after_turn_count: int | None = Query(default=None, ge=0),
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     deadline = time.monotonic() + wait_sec
+    event = _get_or_create_event(_user_turn_events, call_id)
     while True:
+        event.clear()
         with get_db() as conn:
             row = conn.execute("SELECT * FROM calls WHERE call_id = ?", (call_id,)).fetchone()
             if row is None:
@@ -512,46 +539,68 @@ def get_call_muse(
             if after_turn_count is not None
             else user_turn_count > 0
         )
-        if wait_sec == 0 or terminal or has_new_turn or time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if wait_sec == 0 or terminal or has_new_turn or remaining <= 0:
             return _format_muse_call_status(row, turns)
-        time.sleep(0.5)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
 
 
 @app.get("/api/calls/{call_id}/next")
-def get_next_muse_messages(
+async def get_next_muse_messages(
     call_id: str,
+    wait_sec: int = Query(default=0, ge=0, le=25),
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
-    now = utc_now_iso()
-    with get_db() as conn:
-        row = conn.execute("SELECT status FROM calls WHERE call_id = ?", (call_id,)).fetchone()
-        if row is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Call '{call_id}' not found.",
-            )
-        pending = conn.execute(
-            """
-            SELECT id, text, created_at FROM call_messages
-            WHERE call_id = ? AND role = 'muse' AND delivered = 0
-            ORDER BY id ASC
-            """,
-            (call_id,),
-        ).fetchall()
-        if pending:
-            ids = [r["id"] for r in pending]
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"UPDATE call_messages SET delivered = 1 WHERE id IN ({placeholders})",
-                ids,
-            )
-            conn.execute("UPDATE calls SET updated_at = ? WHERE call_id = ?", (now, call_id))
-            conn.commit()
-    return {
-        "call_id": call_id,
-        "call_state": row["status"],
-        "messages": [r["text"] for r in pending],
-    }
+    deadline = time.monotonic() + wait_sec
+    event = _get_or_create_event(_muse_msg_events, call_id)
+    while True:
+        event.clear()
+        now = utc_now_iso()
+        with get_db() as conn:
+            row = conn.execute("SELECT status FROM calls WHERE call_id = ?", (call_id,)).fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Call '{call_id}' not found.",
+                )
+            pending = conn.execute(
+                """
+                SELECT id, text, created_at FROM call_messages
+                WHERE call_id = ? AND role = 'muse' AND delivered = 0
+                ORDER BY id ASC
+                """,
+                (call_id,),
+            ).fetchall()
+            if pending:
+                ids = [r["id"] for r in pending]
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE call_messages SET delivered = 1 WHERE id IN ({placeholders})",
+                    ids,
+                )
+                conn.execute("UPDATE calls SET updated_at = ? WHERE call_id = ?", (now, call_id))
+                conn.commit()
+                return {
+                    "call_id": call_id,
+                    "call_state": row["status"],
+                    "messages": [r["text"] for r in pending],
+                }
+
+        terminal = row["status"] in ("ended", "declined", "missed_timeout", "failed")
+        remaining = deadline - time.monotonic()
+        if wait_sec == 0 or terminal or remaining <= 0:
+            return {
+                "call_id": call_id,
+                "call_state": row["status"],
+                "messages": [],
+            }
+        try:
+            await asyncio.wait_for(event.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
 
 
 @app.post("/api/calls/initiate")
@@ -614,6 +663,9 @@ def update_call_status(
                 (call_id, turn_text, now),
             )
         conn.commit()
+    _notify_event(_user_turn_events, call_id)
+    if new_status in ("ended", "declined", "missed_timeout", "failed"):
+        _notify_event(_muse_msg_events, call_id)
     return {"ok": True, "call_id": call_id, "status": new_status, "updated_at": now}
 
 
