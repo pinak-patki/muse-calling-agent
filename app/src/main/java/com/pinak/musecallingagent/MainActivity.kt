@@ -19,7 +19,7 @@ import android.widget.Toast
 import com.google.firebase.messaging.FirebaseMessaging
 
 class MainActivity : Activity() {
-    private val notificationPermissionRequest = 9001
+    private val permissionsRequestCode = 9001
     private lateinit var bridgeStatusText: TextView
     private lateinit var bridgeUrlInput: EditText
     private lateinit var apiKeyInput: EditText
@@ -28,7 +28,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         MuseNotifications.createChannel(this)
         renderScreen()
-        requestNotificationPermissionIfNeeded()
+        requestStartupPermissionsIfNeeded()
         MuseStandbyService.start(this)
         syncFcmToken(showToast = false)
     }
@@ -94,7 +94,7 @@ class MainActivity : Activity() {
             setOnClickListener { openAppInfoSettings() }
         }
         val note = TextView(this).apply {
-            text = "Stage 6 · Cloud Bridge + Meta Muse Connector"
+            text = "Stage 7 · TTS Briefing + Voice Reply"
             textSize = 13f
             setTextColor(0xFF777987.toInt())
             gravity = Gravity.CENTER
@@ -151,7 +151,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), permissionsRequestCode)
             Toast.makeText(this, "Allow notifications, then tap the test button again.", Toast.LENGTH_LONG).show()
             return false
         }
@@ -166,11 +166,18 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    private fun requestStartupPermissionsIfNeeded() {
+        val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), permissionsRequestCode)
         }
     }
 
@@ -180,8 +187,8 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == notificationPermissionRequest &&
-            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        if (requestCode == permissionsRequestCode &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         ) {
             MuseStandbyService.start(this)
         }
