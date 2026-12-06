@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Locale
 
@@ -28,11 +29,15 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
 
     private var callId: String? = null
     private var callerName: String = "Muse"
-    private var museMessage: String = "Muse is ready to speak with you."
-    private val replySegments = mutableListOf<String>()
+    private var lastMuseMessage: String = "Muse is ready to speak with you."
+    private val conversationTurns = mutableListOf<String>()
+    private val userReplyChunks = mutableListOf<String>()
+    private val pendingSpeakQueue = ArrayDeque<String>()
+
     private var hasReportedEnd = false
     private var keepListeningDuringCall = false
     private var isListening = false
+    private var isSpeaking = false
     private var ttsReady = false
 
     private var tts: TextToSpeech? = null
@@ -40,13 +45,28 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
     private var audioFocusRequest: AudioFocusRequest? = null
 
     private lateinit var stateLabel: TextView
-    private lateinit var messageView: TextView
-    private lateinit var replyView: TextView
+    private lateinit var transcriptScroll: ScrollView
+    private lateinit var transcriptView: TextView
     private lateinit var replyButton: Button
 
     private val restartListeningRunnable = Runnable {
-        if (keepListeningDuringCall && !isFinishing && !isDestroyed) {
+        if (keepListeningDuringCall && !isSpeaking && !isFinishing && !isDestroyed) {
             beginRecognitionSession()
+        }
+    }
+
+    private val pollMuseMessagesRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            val id = callId
+            if (!id.isNullOrBlank() && !isSpeaking) {
+                BridgeClient.fetchNextMuseMessagesAsync(this@CallActivity, id) { messages ->
+                    if (!isFinishing && !isDestroyed && messages.isNotEmpty()) {
+                        onNewMuseMessages(messages)
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 1_500L)
         }
     }
 
@@ -57,26 +77,30 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
 
         callId = intent.getStringExtra(MuseNotifications.EXTRA_CALL_ID)
         callerName = intent.getStringExtra(MuseNotifications.EXTRA_CALLER_NAME) ?: "Muse"
-        museMessage = intent.getStringExtra(MuseNotifications.EXTRA_MESSAGE)
+        lastMuseMessage = intent.getStringExtra(MuseNotifications.EXTRA_MESSAGE)
             ?: "Muse is ready to speak with you."
 
+        conversationTurns.add("$callerName: $lastMuseMessage")
         BridgeClient.reportCallStatusAsync(this, callId, "answered")
         buildUi()
+        renderTranscript()
         requestVoiceAudioFocus()
         tts = TextToSpeech(this, this)
+        if (!callId.isNullOrBlank()) {
+            mainHandler.postDelayed(pollMuseMessagesRunnable, 1_500L)
+        }
     }
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(44, 48, 44, 48)
+            setPadding(40, 40, 40, 36)
             setBackgroundColor(0xFFF7F7FB.toInt())
         }
 
         val title = TextView(this).apply {
             text = callerName
-            textSize = 30f
+            textSize = 28f
             gravity = Gravity.CENTER
             setTextColor(0xFF20212A.toInt())
         }
@@ -85,21 +109,25 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(0xFF1E8E3E.toInt())
-            setPadding(0, 8, 0, 20)
+            setPadding(0, 6, 0, 16)
         }
-        messageView = TextView(this).apply {
-            text = museMessage
-            textSize = 18f
-            gravity = Gravity.CENTER
+
+        transcriptView = TextView(this).apply {
+            textSize = 16f
             setTextColor(0xFF2B2D3A.toInt())
-            setPadding(16, 16, 16, 20)
+            setLineSpacing(6f, 1.15f)
+            setPadding(16, 16, 16, 16)
         }
-        replyView = TextView(this).apply {
-            text = "Your reply will appear here continuously as you speak."
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF5F6373.toInt())
-            setPadding(12, 8, 12, 24)
+        transcriptScroll = ScrollView(this).apply {
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            addView(transcriptView, matchWrap())
+        }
+        val scrollParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ).apply {
+            bottomMargin = 16
         }
 
         replyButton = Button(this).apply {
@@ -107,8 +135,8 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             setOnClickListener { toggleListening() }
         }
         val replayButton = Button(this).apply {
-            text = "Replay Message"
-            setOnClickListener { speakMuseMessage() }
+            text = "Replay Last Message"
+            setOnClickListener { speakText(lastMuseMessage) }
         }
         val endButton = Button(this).apply {
             text = "End Call"
@@ -117,8 +145,7 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
 
         root.addView(title, matchWrap())
         root.addView(stateLabel, matchWrap())
-        root.addView(messageView, matchWrap())
-        root.addView(replyView, matchWrap())
+        root.addView(transcriptScroll, scrollParams)
         root.addView(replyButton, matchWrap())
         root.addView(replayButton, matchWrap())
         root.addView(endButton, matchWrap())
@@ -166,12 +193,20 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
         engine.setPitch(1.0f)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                mainHandler.post { stateLabel.text = "$callerName is speaking..." }
+                mainHandler.post {
+                    isSpeaking = true
+                    stateLabel.text = "$callerName is speaking..."
+                }
             }
 
             override fun onDone(utteranceId: String?) {
                 mainHandler.post {
-                    if (!isFinishing && !isDestroyed) {
+                    isSpeaking = false
+                    if (isFinishing || isDestroyed) return@post
+                    if (pendingSpeakQueue.isNotEmpty()) {
+                        val next = pendingSpeakQueue.removeFirst()
+                        speakText(next)
+                    } else {
                         startContinuousListening(autoTriggered = true)
                     }
                 }
@@ -179,17 +214,34 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                mainHandler.post { stateLabel.text = "Could not speak message" }
+                mainHandler.post {
+                    isSpeaking = false
+                    stateLabel.text = "Could not speak message"
+                }
             }
         })
         ttsReady = true
-        speakMuseMessage()
+        speakText(lastMuseMessage)
     }
 
-    private fun speakMuseMessage() {
+    private fun onNewMuseMessages(messages: List<String>) {
+        for (msg in messages) {
+            lastMuseMessage = msg
+            conversationTurns.add("$callerName: $msg")
+            pendingSpeakQueue.addLast(msg)
+        }
+        renderTranscript()
+        if (!isSpeaking && ttsReady && pendingSpeakQueue.isNotEmpty()) {
+            val next = pendingSpeakQueue.removeFirst()
+            speakText(next)
+        }
+    }
+
+    private fun speakText(text: String) {
         if (!ttsReady) return
         stopContinuousListening()
-        tts?.speak(museMessage, TextToSpeech.QUEUE_FLUSH, null, "muse_briefing")
+        isSpeaking = true
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "muse_turn_${System.currentTimeMillis()}")
     }
 
     private fun toggleListening() {
@@ -203,6 +255,7 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun startContinuousListening(autoTriggered: Boolean) {
+        if (isSpeaking) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             if (!autoTriggered) {
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), micPermissionCode)
@@ -216,14 +269,13 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             return
         }
 
-        tts?.stop()
         keepListeningDuringCall = true
         replyButton.text = "Pause Mic"
         beginRecognitionSession()
     }
 
     private fun beginRecognitionSession() {
-        if (!keepListeningDuringCall || isFinishing || isDestroyed) return
+        if (!keepListeningDuringCall || isSpeaking || isFinishing || isDestroyed) return
         mainHandler.removeCallbacks(restartListeningRunnable)
 
         if (speechRecognizer == null) {
@@ -236,17 +288,17 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
         }
         isListening = true
-        stateLabel.text = "Listening (stays active until End Call)..."
+        stateLabel.text = "Listening — speak whenever ready..."
         speechRecognizer?.startListening(intent)
     }
 
     private fun scheduleListeningRestart(delayMs: Long) {
-        if (!keepListeningDuringCall || isFinishing || isDestroyed) return
+        if (!keepListeningDuringCall || isSpeaking || isFinishing || isDestroyed) return
         mainHandler.removeCallbacks(restartListeningRunnable)
         mainHandler.postDelayed(restartListeningRunnable, delayMs)
     }
@@ -261,25 +313,26 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
         replyButton.text = "Start Mic"
     }
 
-    private fun currentReplyTranscript(): String? {
-        if (replySegments.isEmpty()) return null
-        return replySegments.joinToString(" ").trim().takeIf { it.isNotEmpty() }
+    private fun currentFullUserReply(): String? {
+        if (userReplyChunks.isEmpty()) return null
+        return userReplyChunks.joinToString(" ").trim().takeIf { it.isNotEmpty() }
     }
 
-    private fun renderReplyTranscript(partial: String? = null) {
-        val saved = currentReplyTranscript()
-        replyView.text = when {
-            saved != null && !partial.isNullOrBlank() -> "You said:\n$saved\n\n...$partial"
-            saved != null -> "You said:\n$saved"
-            !partial.isNullOrBlank() -> "Listening: $partial"
-            else -> "Your reply will appear here continuously as you speak."
+    private fun renderTranscript(partial: String? = null) {
+        val sb = StringBuilder(conversationTurns.joinToString("\n\n"))
+        if (!partial.isNullOrBlank()) {
+            sb.append("\n\nYou (listening): ").append(partial)
+        }
+        transcriptView.text = sb.toString()
+        transcriptScroll.post {
+            transcriptScroll.fullScroll(ScrollView.FOCUS_DOWN)
         }
     }
 
     private fun buildRecognitionListener() = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            if (keepListeningDuringCall) {
-                stateLabel.text = "Listening (stays active until End Call)..."
+            if (keepListeningDuringCall && !isSpeaking) {
+                stateLabel.text = "Listening — speak whenever ready..."
             }
         }
 
@@ -288,14 +341,14 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
         override fun onBufferReceived(buffer: ByteArray?) {}
 
         override fun onEndOfSpeech() {
-            if (keepListeningDuringCall) {
-                stateLabel.text = "Listening..."
+            if (keepListeningDuringCall && !isSpeaking) {
+                stateLabel.text = "Sending..."
             }
         }
 
         override fun onError(error: Int) {
             isListening = false
-            if (!keepListeningDuringCall) return
+            if (!keepListeningDuringCall || isSpeaking) return
 
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 keepListeningDuringCall = false
@@ -311,7 +364,6 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
                 return
             }
 
-            // Timeout / no-match / transient audio pauses: keep listening continuously.
             scheduleListeningRestart(300L)
         }
 
@@ -320,18 +372,19 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val chunk = matches?.firstOrNull()?.trim().orEmpty()
             if (chunk.isNotEmpty()) {
-                replySegments.add(chunk)
-                renderReplyTranscript()
-                val fullReply = currentReplyTranscript()
-                stateLabel.text = "Saved for $callerName — keep speaking or tap End Call"
+                userReplyChunks.add(chunk)
+                conversationTurns.add("You: $chunk")
+                renderTranscript()
+                stateLabel.text = "Sent to $callerName — waiting or keep speaking..."
                 BridgeClient.reportCallStatusAsync(
                     this@CallActivity,
                     callId,
                     "answered",
-                    userReply = fullReply
+                    userReply = currentFullUserReply(),
+                    turnText = chunk
                 )
             }
-            if (keepListeningDuringCall) {
+            if (keepListeningDuringCall && !isSpeaking) {
                 scheduleListeningRestart(250L)
             }
         }
@@ -342,7 +395,7 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
                 ?.firstOrNull()
                 ?.trim()
             if (!partial.isNullOrEmpty()) {
-                renderReplyTranscript(partial)
+                renderTranscript(partial)
             }
         }
 
@@ -375,11 +428,12 @@ class CallActivity : Activity(), TextToSpeech.OnInitListener {
             this,
             callId,
             "ended",
-            userReply = currentReplyTranscript()
+            userReply = currentFullUserReply()
         )
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(pollMuseMessagesRunnable)
         stopContinuousListening()
         reportCallEndedOnce()
         tts?.stop()

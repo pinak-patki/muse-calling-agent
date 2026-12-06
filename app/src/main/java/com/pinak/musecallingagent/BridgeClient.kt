@@ -91,7 +91,7 @@ object BridgeClient {
                 put("device_id", deviceId)
                 put("fcm_token", token)
                 put("device_name", deviceName)
-                put("app_version", "0.3.0")
+                put("app_version", "0.4.0")
             }
             val (ok, detail) = postJson("$baseUrl/api/devices/register", payload, apiKey)
             if (!ok) {
@@ -109,7 +109,8 @@ object BridgeClient {
         context: Context,
         callId: String?,
         status: String,
-        userReply: String? = null
+        userReply: String? = null,
+        turnText: String? = null
     ) {
         if (callId.isNullOrBlank()) return
         val appContext = context.applicationContext
@@ -121,11 +122,67 @@ object BridgeClient {
                 if (!userReply.isNullOrBlank()) {
                     put("user_reply", userReply)
                 }
+                if (!turnText.isNullOrBlank()) {
+                    put("turn_text", turnText)
+                }
             }
             val (ok, detail) = postJson("$baseUrl/api/calls/$callId/status", payload, apiKey)
             if (!ok) {
                 Log.w(TAG, "Failed to report status '$status' for call $callId: $detail")
             }
+        }
+    }
+
+    fun fetchNextMuseMessagesAsync(
+        context: Context,
+        callId: String?,
+        onMessages: (List<String>) -> Unit
+    ) {
+        if (callId.isNullOrBlank()) return
+        val appContext = context.applicationContext
+        val baseUrl = getBridgeUrl(appContext)
+        val apiKey = getApiKey(appContext)
+        executor.execute {
+            val (ok, body) = getRequest("$baseUrl/api/calls/$callId/next", apiKey)
+            if (!ok || body.isBlank()) return@execute
+            try {
+                val json = JSONObject(body)
+                val arr = json.optJSONArray("messages") ?: return@execute
+                if (arr.length() == 0) return@execute
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotEmpty()) list.add(item)
+                }
+                if (list.isNotEmpty()) {
+                    mainHandler.post { onMessages(list) }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse /next response", e)
+            }
+        }
+    }
+
+    private fun getRequest(endpoint: String, apiKey: String): Pair<Boolean, String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(endpoint)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                if (apiKey.isNotEmpty()) {
+                    setRequestProperty("X-API-Key", apiKey)
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+            (code in 200..299) to text
+        } catch (e: Exception) {
+            false to (e.message ?: e.javaClass.simpleName)
+        } finally {
+            conn?.disconnect()
         }
     }
 
