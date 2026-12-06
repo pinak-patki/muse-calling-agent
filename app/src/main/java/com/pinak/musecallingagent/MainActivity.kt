@@ -1,0 +1,205 @@
+package com.pinak.musecallingagent
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import com.google.firebase.messaging.FirebaseMessaging
+
+class MainActivity : Activity() {
+    private val notificationPermissionRequest = 9001
+    private lateinit var bridgeStatusText: TextView
+    private lateinit var bridgeUrlInput: EditText
+    private lateinit var apiKeyInput: EditText
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        MuseNotifications.createChannel(this)
+        renderScreen()
+        requestNotificationPermissionIfNeeded()
+        MuseStandbyService.start(this)
+        syncFcmToken(showToast = false)
+    }
+
+    private fun renderScreen() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(40, 40, 40, 40)
+            setBackgroundColor(0xFFF7F7FB.toInt())
+        }
+
+        val title = TextView(this).apply {
+            text = "Muse Calling Agent"
+            textSize = 26f
+            setTextColor(0xFF20212A.toInt())
+            gravity = Gravity.CENTER
+        }
+        val subtitle = TextView(this).apply {
+            text = "Compact incoming-call alerts driven by Meta Muse via FCM."
+            textSize = 15f
+            setTextColor(0xFF666875.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, 12, 0, 20)
+        }
+        bridgeUrlInput = EditText(this).apply {
+            hint = "Bridge URL (e.g. https://your-app.onrender.com)"
+            setText(BridgeClient.getBridgeUrl(this@MainActivity))
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        apiKeyInput = EditText(this).apply {
+            hint = "Bridge API Key (optional for local)"
+            setText(BridgeClient.getApiKey(this@MainActivity))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        val registerButton = Button(this).apply {
+            text = "Save & Register Device"
+            setOnClickListener {
+                BridgeClient.setBridgeUrl(this@MainActivity, bridgeUrlInput.text.toString())
+                BridgeClient.setApiKey(this@MainActivity, apiKeyInput.text.toString())
+                syncFcmToken(showToast = true)
+            }
+        }
+        bridgeStatusText = TextView(this).apply {
+            text = "FCM status: checking token..."
+            textSize = 13f
+            setTextColor(0xFF4B5563.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, 8, 0, 18)
+        }
+        val testButton = Button(this).apply {
+            text = "Test local incoming alert"
+            setOnClickListener { showTestAlertNow() }
+        }
+        val settingsButton = Button(this).apply {
+            text = "Notification settings"
+            setOnClickListener { openNotificationSettings() }
+        }
+        val batteryButton = Button(this).apply {
+            text = "App info & battery settings"
+            setOnClickListener { openAppInfoSettings() }
+        }
+        val note = TextView(this).apply {
+            text = "Stage 6 · Cloud Bridge + Meta Muse Connector"
+            textSize = 13f
+            setTextColor(0xFF777987.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, 20, 0, 0)
+        }
+
+        root.addView(title, matchWrap())
+        root.addView(subtitle, matchWrap())
+        root.addView(bridgeUrlInput, matchWrap())
+        root.addView(apiKeyInput, matchWrap())
+        root.addView(registerButton, matchWrap())
+        root.addView(bridgeStatusText, matchWrap())
+        root.addView(testButton, matchWrap())
+        root.addView(settingsButton, matchWrap())
+        root.addView(batteryButton, matchWrap())
+        root.addView(note, matchWrap())
+        setContentView(root)
+    }
+
+    private fun matchWrap() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+    )
+
+    private fun syncFcmToken(showToast: Boolean) {
+        bridgeStatusText.text = "FCM status: fetching token..."
+        FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+            if (!task.isSuccessful) {
+                val msg = task.exception?.message ?: "Token fetch failed"
+                bridgeStatusText.text = "FCM error: $msg"
+                if (showToast) {
+                    Toast.makeText(this, "FCM token failed: $msg", Toast.LENGTH_LONG).show()
+                }
+                return@addOnCompleteListener
+            }
+            val token = task.result
+            BridgeClient.registerDeviceAsync(this, token) { ok, detail ->
+                if (ok) {
+                    bridgeStatusText.text = "Bridge connected (${BridgeClient.getBridgeUrl(this)})"
+                    if (showToast) {
+                        Toast.makeText(this, "Registered with Muse bridge.", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    bridgeStatusText.text = "FCM token ready; bridge unreachable ($detail)"
+                    if (showToast) {
+                        Toast.makeText(this, "Bridge unreachable: $detail", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
+            Toast.makeText(this, "Allow notifications, then tap the test button again.", Toast.LENGTH_LONG).show()
+            return false
+        }
+        return true
+    }
+
+    private fun showTestAlertNow() {
+        if (!hasNotificationPermission()) return
+        IncomingCallService.start(
+            this,
+            "Your daily briefing is ready. Tap Answer when you're free."
+        )
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == notificationPermissionRequest &&
+            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        ) {
+            MuseStandbyService.start(this)
+        }
+    }
+
+    private fun openNotificationSettings() {
+        val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, MuseNotifications.CHANNEL_ID)
+        }
+        startActivity(intent)
+    }
+
+    private fun openAppInfoSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName")
+        )
+        startActivity(intent)
+    }
+}

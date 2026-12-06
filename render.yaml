@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: muse-calling-bridge
+    runtime: python
+    plan: free
+    rootDir: bridge
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: MUSE_BRIDGE_API_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: MUSE_FALLBACK_FCM_TOKEN
+        sync: false
