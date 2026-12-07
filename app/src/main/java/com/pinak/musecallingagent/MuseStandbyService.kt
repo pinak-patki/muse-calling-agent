@@ -8,12 +8,47 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.google.firebase.messaging.FirebaseMessaging
 
 class MuseStandbyService : Service() {
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            syncDeviceRegistration(applicationContext, force = false)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            connectivityManager = cm
+            cm?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to register network callback", e)
+        }
+    }
+
+    override fun onDestroy() {
+        if (networkCallbackRegistered) {
+            try {
+                connectivityManager?.unregisterNetworkCallback(networkCallback)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to unregister network callback", e)
+            }
+            networkCallbackRegistered = false
+        }
+        super.onDestroy()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_STANDBY) {
@@ -32,6 +67,8 @@ class MuseStandbyService : Service() {
         } else {
             startForeground(STANDBY_NOTIFICATION_ID, notification)
         }
+
+        syncDeviceRegistration(applicationContext, force = false)
         return START_STICKY
     }
 
@@ -102,6 +139,36 @@ class MuseStandbyService : Service() {
                 context.startService(intent)
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to stop MuseStandbyService", e)
+            }
+        }
+
+        fun syncDeviceRegistration(
+            context: Context,
+            force: Boolean = false,
+            onDone: (() -> Unit)? = null
+        ) {
+            val appContext = context.applicationContext
+            if (!BridgeClient.hasConfiguredBridge(appContext)) {
+                onDone?.invoke()
+                return
+            }
+            if (!force && BridgeClient.wasRegisteredRecently(appContext)) {
+                onDone?.invoke()
+                return
+            }
+            try {
+                FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                    if (!task.isSuccessful || task.result.isNullOrBlank()) {
+                        onDone?.invoke()
+                        return@addOnCompleteListener
+                    }
+                    BridgeClient.registerDeviceAsync(appContext, task.result) { _, _ ->
+                        onDone?.invoke()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to sync FCM registration", e)
+                onDone?.invoke()
             }
         }
     }

@@ -22,9 +22,17 @@ object BridgeClient {
     private const val KEY_FCM_TOKEN = "fcm_token"
     const val DEFAULT_BRIDGE_URL = "http://127.0.0.1:8000"
 
+    private const val REGISTER_MIN_INTERVAL_MS = 5 * 60_000L
+
     private val executor = Executors.newSingleThreadExecutor()
     private val pollExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var lastRegisteredAtMs: Long = 0L
+
+    @Volatile
+    private var lastRegisteredSignature: String = ""
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -37,9 +45,16 @@ object BridgeClient {
             ?: DEFAULT_BRIDGE_URL
     }
 
+    fun hasConfiguredBridge(context: Context): Boolean {
+        val url = getBridgeUrl(context)
+        return url != DEFAULT_BRIDGE_URL &&
+            (url.startsWith("https://", ignoreCase = true) ||
+                url.startsWith("http://", ignoreCase = true))
+    }
+
     fun setBridgeUrl(context: Context, url: String) {
         val cleaned = url.trim().trimEnd('/').ifEmpty { DEFAULT_BRIDGE_URL }
-        prefs(context).edit().putString(KEY_BRIDGE_URL, cleaned).apply()
+        prefs(context).edit().putString(KEY_BRIDGE_URL, cleaned).commit()
     }
 
     fun getApiKey(context: Context): String {
@@ -47,7 +62,16 @@ object BridgeClient {
     }
 
     fun setApiKey(context: Context, apiKey: String) {
-        prefs(context).edit().putString(KEY_API_KEY, apiKey.trim()).apply()
+        prefs(context).edit().putString(KEY_API_KEY, apiKey.trim()).commit()
+    }
+
+    fun saveCredentials(context: Context, url: String, apiKey: String) {
+        val cleanedUrl = url.trim().trimEnd('/').ifEmpty { DEFAULT_BRIDGE_URL }
+        val cleanedKey = apiKey.trim()
+        prefs(context).edit()
+            .putString(KEY_BRIDGE_URL, cleanedUrl)
+            .putString(KEY_API_KEY, cleanedKey)
+            .commit()
     }
 
     fun getDeviceId(context: Context): String {
@@ -55,16 +79,22 @@ object BridgeClient {
         val existing = p.getString(KEY_DEVICE_ID, null)
         if (!existing.isNullOrBlank()) return existing
         val created = UUID.randomUUID().toString()
-        p.edit().putString(KEY_DEVICE_ID, created).apply()
+        p.edit().putString(KEY_DEVICE_ID, created).commit()
         return created
     }
 
     fun saveFcmToken(context: Context, token: String) {
-        prefs(context).edit().putString(KEY_FCM_TOKEN, token).apply()
+        prefs(context).edit().putString(KEY_FCM_TOKEN, token).commit()
     }
 
     fun getFcmToken(context: Context): String? {
         return prefs(context).getString(KEY_FCM_TOKEN, null)
+    }
+
+    fun wasRegisteredRecently(context: Context): Boolean {
+        val signature = "${getBridgeUrl(context)}|${getApiKey(context)}|${getFcmToken(context).orEmpty()}"
+        if (signature != lastRegisteredSignature) return false
+        return System.currentTimeMillis() - lastRegisteredAtMs < REGISTER_MIN_INTERVAL_MS
     }
 
     fun registerDeviceAsync(
@@ -92,12 +122,36 @@ object BridgeClient {
                 put("device_id", deviceId)
                 put("fcm_token", token)
                 put("device_name", deviceName)
-                put("app_version", "0.4.0")
+                put("app_version", "0.5.0")
             }
-            val (ok, detail) = postJson("$baseUrl/api/devices/register", payload, apiKey)
+            // Render free tier can take 30-50s to cold start; allow a generous timeout + 1 retry.
+            var result = postJson(
+                endpoint = "$baseUrl/api/devices/register",
+                body = payload,
+                apiKey = apiKey,
+                connectTimeoutMs = 20_000,
+                readTimeoutMs = 65_000
+            )
+            if (!result.first) {
+                try {
+                    Thread.sleep(2_000L)
+                } catch (_: InterruptedException) {
+                }
+                result = postJson(
+                    endpoint = "$baseUrl/api/devices/register",
+                    body = payload,
+                    apiKey = apiKey,
+                    connectTimeoutMs = 20_000,
+                    readTimeoutMs = 65_000
+                )
+            }
+
+            val (ok, detail) = result
             if (!ok) {
                 Log.w(TAG, "Device registration failed: $detail")
             } else {
+                lastRegisteredAtMs = System.currentTimeMillis()
+                lastRegisteredSignature = "$baseUrl|$apiKey|$token"
                 Log.i(TAG, "Device registered at $baseUrl for $deviceId")
             }
             onComplete?.let { cb ->
@@ -193,14 +247,20 @@ object BridgeClient {
         }
     }
 
-    private fun postJson(endpoint: String, body: JSONObject, apiKey: String): Pair<Boolean, String> {
+    private fun postJson(
+        endpoint: String,
+        body: JSONObject,
+        apiKey: String,
+        connectTimeoutMs: Int = 15_000,
+        readTimeoutMs: Int = 15_000
+    ): Pair<Boolean, String> {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL(endpoint)
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 10_000
-                readTimeout = 10_000
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 if (apiKey.isNotEmpty()) {
